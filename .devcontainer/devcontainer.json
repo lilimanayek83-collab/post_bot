@@ -1,0 +1,5 @@
+{
+  "name": "post-bot-worker",
+  "postStartCommand": "bash .devcontainer/start_worker.sh",
+  "image": "mcr.microsoft.com/devcontainers/python:1-3.11-bookworm"
+}
