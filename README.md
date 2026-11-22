@@ -195,4 +195,4 @@ docker compose down                         # stop
 
 
 
-------------------- Developer Rajat Nayek-----------------------
+------------------- Developer Rajat Nayek Manaager-Worker Bot-----------------------
