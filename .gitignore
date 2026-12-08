@@ -1,0 +1,27 @@
+.env
+venv/
+*.session
+
+# Runtime database and session files
+data/
+
+# Downloaded media and temporary files
+downloads/
+temp/
+
+# Python virtual environment
+venv/
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.session-journal
+*.session.lock
+*.log
+.bootstrap.lock
+.worker-logs/

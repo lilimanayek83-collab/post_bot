@@ -1,0 +1,10 @@
+{
+  "name": "post-bot-worker",
+  "postCreateCommand": "cd \"${CODESPACE_VSCODE_FOLDER:-$PWD}\" && bash .devcontainer/start_worker.sh",
+  "postStartCommand": "cd \"${CODESPACE_VSCODE_FOLDER:-$PWD}\" && bash .devcontainer/start_worker.sh",
+  "postAttachCommand": "cd \"${CODESPACE_VSCODE_FOLDER:-$PWD}\" && bash .devcontainer/start_worker.sh",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": ".."
+  }
+}
