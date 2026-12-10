@@ -3564,6 +3564,16 @@ async def process_torrent_job(job: dict):
                         f"`S02E07 <your magnet link>`")
             detected["season"], detected["episode"] = season, episode
             detected["base"] = os.path.splitext(vname)[0] or name
+            if not job.get("eg_checked"):
+                # The queue-time check only saw the post title. Now the real Season/Episode is known: check again.
+                try:
+                    iss, dp = await analyze_episodes(batch, [(season, episode, None)], skip_job=job.get("eg_id") or job_id)
+                    if iss and await hold_for_decision(job, batch, [(season, episode, None)], iss, dp,
+                                                       "torrent (checked after reading its metadata)", late=True):
+                        return (f"⏸ **Held** — {_fmt_ep(season, episode)} doesn't look right; the question is in the "
+                                f"Debug Channel (Post / Replace / Cancel).")
+                except Exception as e:
+                    print(f"[episode gate] late check failed, continuing: {e}")
             return None
         # ---------- STEP 1: download the video out of the torrent ----------
         result = await resolve_and_download_torrent(
@@ -3574,7 +3584,9 @@ async def process_torrent_job(job: dict):
 
         if not result.get("ok"):
             err = result.get("error", "unknown error")
-            if err == "cancelled" or cancel_event.is_set():
+            if err.startswith("⏸"):
+                await status.done(f"{err}\n`{display[:60]}`")
+            elif err == "cancelled" or cancel_event.is_set():
                 await status.done(f"🛑 **Job cancelled.**\n`{display[:60]}`")
             else:
                 await status.done(f"❌ **Torrent failed**\n`{display[:60]}`\n\n{err}")
@@ -3883,7 +3895,7 @@ def _track(chat_id, msg):
         tr["msgs"].append({"c": int(chat_id), "m": mid, "t": tr.get("tag")})
 
 
-async def analyze_episodes(batch: dict, entries: List[Tuple[int, int, Optional[int]]]):
+async def analyze_episodes(batch: dict, entries: List[Tuple[int, int, Optional[int]]], skip_job: Optional[str] = None):
     """entries: [(season, episode, quality_index_or_None)]. Returns (issue_lines, duplicate_entries)."""
     bid = str(batch["_id"])
     a = batch.get("anime") or {}
@@ -3898,8 +3910,8 @@ async def analyze_episodes(batch: dict, entries: List[Tuple[int, int, Optional[i
     async for d in db.eplog.find({"batch_id": bid}, {"items": 1}):
         for it in d.get("items", []):
             known.append((int(it[0]), int(it[1]), it[2] if len(it) > 2 else None))
-    for b, ents in list(INFLIGHT.values()):
-        if b == bid:
+    for jid2, (b, ents) in list(INFLIGHT.items()):
+        if b == bid and jid2 != skip_job:
             known.extend(ents)
             for s, e, _q in ents:        # jobs still waiting in the queue count as "already uploaded"
                 if (last_s or s, last_e) < (s, e):
@@ -3934,34 +3946,37 @@ async def analyze_episodes(batch: dict, entries: List[Tuple[int, int, Optional[i
     return issues, dups
 
 
+def gate_season(batch: dict, season: int) -> Tuple[int, bool]:
+    """Torrent titles often carry no season ("Show - 11"). For the queue-time check borrow it from the batch.
+    Returns (season, exact) — exact=False means the check is repeated once the torrent's metadata is known."""
+    if season:
+        return season, True
+    a = batch.get("anime") or {}
+    ls = a.get("last_uploaded_season")
+    if isinstance(ls, (int, float)) and ls:
+        return int(ls), False
+    try:
+        n = int(str(a.get("season") or "0").strip() or 0)
+    except ValueError:
+        n = 0
+    return (n or 1), False
+
+
 async def _eg_targets() -> Tuple[Optional[int], List[int]]:
     st = await db.get_settings()
     dbg = st.get("debug_channel")
     return (dbg["id"] if dbg and dbg.get("id") else None), list(Config.ADMIN)
 
 
-async def gate_enqueue(job: dict, batch: dict, entries, origin: str) -> str:
-    """Queue `job` now if its episodes look fine, otherwise hold it and ask in the Debug Channel.
-    Returns "queued" or "held"."""
-    jid = job.get("eg_id") or job.get("job_id") or uuid.uuid4().hex[:10]
-    job["eg_id"] = jid
-    bid = str(batch["_id"])
-    try:
-        issues, dups = await analyze_episodes(batch, entries) if entries else ([], [])
-    except Exception as e:
-        print(f"[episode gate] analysis failed, queueing normally: {e}")
-        issues, dups = [], []
-    if not issues:
-        INFLIGHT[jid] = (bid, list(entries))
-        await file_queue.put(job)
-        return "queued"
-
+async def hold_for_decision(job: dict, batch: dict, entries, issues: List[str], dups, origin: str, late: bool = False) -> bool:
+    """Post the Cancel / Replace / Post question in the Debug Channel (admins' DMs if none is set).
+    Returns False when nobody could be asked."""
     a = batch.get("anime") or {}
     last_txt = (_fmt_ep(a.get("last_uploaded_season") or 0, a.get("last_uploaded_episode") or 0)
                 if a.get("last_uploaded_season") else f"E{int(a.get('last_uploaded_episode') or 0):02d}")
-    incoming = ", ".join(f"{_fmt_ep(s, e)}" + (f" {quality_label(q)}" if q not in (None, -1) else "") for s, e, q in entries)
+    incoming = ", ".join(f"{_fmt_ep(s_, e_)}" + (f" {quality_label(q)}" if q not in (None, -1) else "") for s_, e_, q in entries)
     text = (f"⚠️ **Episode check — {_mdsafe(batch['name'])}**\n\n"
-            f"📥 Incoming: `{incoming[:300]}`\n⬆️ Last uploaded: `{last_txt}`\n"
+            f"📥 Incoming: `{incoming[:300] or '?'}`\n⬆️ Last uploaded: `{last_txt}`\n"
             f"📌 Source: {origin}\n\n" + "\n".join(issues) +
             ("\n\n_Replace deletes the old post(s) after the new one is posted._" if dups else ""))
     token = uuid.uuid4().hex[:10]
@@ -3970,14 +3985,17 @@ async def gate_enqueue(job: dict, batch: dict, entries, origin: str) -> str:
         row.append(InlineKeyboardButton("♻️ Replace", callback_data=f"epg_replace_{token}"))
     row.append(InlineKeyboardButton("❌ Cancel", callback_data=f"epg_cancel_{token}"))
     kb = InlineKeyboardMarkup([row])
-    rec = {"job": job, "batch_id": bid, "entries": [list(x) for x in entries], "dups": [list(x) for x in dups], "text": text}
+    keep = ("type", "job_id", "batch_id", "source", "is_local", "cleanup_source", "hint", "display", "requested_by",
+            "chat_id", "auto_key", "dup_link", "eg_id")
+    pjob = {k: job[k] for k in keep if k in job} if late else job
+    rec = {"job": pjob, "batch_id": str(batch["_id"]), "entries": [list(x) for x in entries],
+           "dups": [list(x) for x in dups], "text": text, "late": late}
     PENDING_EG[token] = rec
     if job.get("type") == "torrent":          # plain-dict jobs survive a restart
         try:
             await db.db.episode_pending.replace_one({"_id": token}, {"_id": token, **rec, "at": datetime.now().isoformat()}, upsert=True)
         except Exception as e:
             print(f"[episode gate] couldn't persist pending job: {e}")
-
     dbg_id, admins = await _eg_targets()
     sent = False
     if dbg_id:
@@ -3995,16 +4013,61 @@ async def gate_enqueue(job: dict, batch: dict, entries, origin: str) -> str:
                 sent = True
             except Exception:
                 pass
-    if not sent:      # nobody could be asked: never lose the post
+    if not sent:
         PENDING_EG.pop(token, None)
+        try:
+            await db.db.episode_pending.delete_one({"_id": token})
+        except Exception:
+            pass
+    return sent
+
+
+async def gate_enqueue(job: dict, batch: dict, entries, origin: str, exact: bool = True,
+                       force_issue: Optional[str] = None) -> str:
+    """Queue `job` now if its episodes look fine, otherwise hold it and ask in the Debug Channel.
+    exact=False: the season was guessed from the batch, so the check is repeated on the torrent's metadata.
+    force_issue: always ask (used for an already-handled torrent link).
+    Returns "queued", "held" or "dropped" (force_issue and nobody could be asked)."""
+    jid = job.get("eg_id") or job.get("job_id") or uuid.uuid4().hex[:10]
+    job["eg_id"] = jid
+    bid = str(batch["_id"])
+    try:
+        issues, dups = await analyze_episodes(batch, entries) if entries else ([], [])
+    except Exception as e:
+        print(f"[episode gate] analysis failed, queueing normally: {e}")
+        issues, dups = [], []
+        for aid in Config.ADMIN:
+            try:
+                await app.send_message(aid, f"⚠️ **Episode check crashed** — `{batch['name']}` was queued WITHOUT the check.\n`{e}`")
+            except Exception:
+                pass
+    la = (batch.get("anime") or {}).get("last_uploaded_episode")
+    print(f"[episode gate] {origin}: batch='{batch['name']}' entries={list(entries)} last_uploaded={la!r} -> "
+          f"{'HOLD ' + str(len(issues)) + ' issue(s)' if issues or force_issue else 'ok, queued'}")
+    if force_issue:
+        issues = [force_issue] + [i for i in issues if "Duplicate" not in i and "Same as last" not in i]
+        for x in entries:
+            if tuple(x) not in [tuple(d) for d in dups]:
+                dups.append(tuple(x))
+    if not issues:
+        job["eg_checked"] = bool(entries) and exact
         INFLIGHT[jid] = (bid, list(entries))
         await file_queue.put(job)
         return "queued"
-    return "held"
+    if await hold_for_decision(job, batch, entries, issues, dups, origin):
+        return "held"
+    if force_issue:
+        return "dropped"
+    job["eg_checked"] = False                 # nobody could be asked: never lose the post
+    INFLIGHT[jid] = (bid, list(entries))
+    await file_queue.put(job)
+    return "queued"
 
 
 @app.on_callback_query(filters.regex(r"^epg_(post|replace|cancel)_[0-9a-f]{10}$"), group=-3)
 async def episode_gate_cb(client, cq):
+    if Config.ROLE == "worker":               # only the manager / standalone bot answers these buttons
+        raise StopPropagation
     uid = cq.from_user.id if cq.from_user else None
     if not is_admin(uid):
         await cq.answer("Admins only.", show_alert=True)
@@ -4031,7 +4094,7 @@ async def episode_gate_cb(client, cq):
     who = (cq.from_user.first_name or str(uid)) if cq.from_user else str(uid)
     jid = job.get("eg_id") or job.get("job_id") or token
     if action == "cancel":
-        if job.get("auto_key"):
+        if job.get("auto_key") and not job.get("dup_link"):
             await db.release_torrent_post(job["auto_key"])
         if job.get("is_local") and job.get("cleanup_source"):
             await cleanup_files(job["source"])
@@ -4040,6 +4103,12 @@ async def episode_gate_cb(client, cq):
     else:
         if action == "replace":
             job["replace"] = rec["dups"]
+        job["eg_checked"] = True
+        if rec.get("late"):                   # found out on the worker: give the re-queued job a fresh id
+            job["job_id"] = new_job_id()
+            job["eg_id"] = job["job_id"]
+            jid = job["eg_id"]
+            register_job(job["job_id"], job.get("requested_by") or 0, job.get("display") or "")
         INFLIGHT[jid] = (rec["batch_id"], [tuple(x) for x in rec["entries"]])
         await file_queue.put(job)
         verdict = (f"♻️ **Replace** chosen by {_mdsafe(who)} — posting, then deleting the old post(s)."
@@ -4120,6 +4189,37 @@ def parse_last_ep(text: str) -> Optional[Tuple[Optional[int], int]]:
     if t.isdigit():
         return None, int(t)
     return None
+
+
+@app.on_message(filters.command("ep_status") & filters.private & staff_filter)
+async def ep_status_cmd(client, message):
+    """/ep_status <part of batch name> — what the episode check sees for that batch (and proves this build has it)."""
+    q = " ".join(message.command[1:]).strip().lower()
+    st = await db.get_settings()
+    dbg = st.get("debug_channel")
+    lines = ["🧪 **Episode check — status** (this build has it ✅)",
+             f"🐞 Debug Channel: {dbg['title'] if dbg and dbg.get('id') else '❌ not set (questions go to admin DMs)'}", ""]
+    if not q:
+        lines.append("Send `/ep_status <part of a batch name>` to see its last uploaded episode.")
+    else:
+        found = 0
+        async for b in db.batches.find({"name": {"$regex": re.escape(q), "$options": "i"}}).limit(5):
+            found += 1
+            a = b.get("anime") or {}
+            raw = a.get("last_uploaded_episode")
+            try:
+                le = int(raw or 0)
+            except (TypeError, ValueError):
+                le = 0
+            ls = a.get("last_uploaded_season")
+            nxt = f"S{int(ls):02d}E{le + 1:02d}" if ls else f"E{le + 1:02d}"
+            n_logged = await db.eplog.count_documents({"batch_id": str(b["_id"])})
+            lines.append(f"📁 **{_mdsafe(b['name'])}**\n   last uploaded: `{raw!r}` (season `{ls!r}`) → next expected `{nxt}`"
+                         + ("" if le else "\n   ⚠️ value is empty/0 — the check is OFF for this batch until it is set")
+                         + f"\n   posts logged: {n_logged}")
+        if not found:
+            lines.append("No batch matches that name.")
+    await message.reply_text("\n".join(lines))
 
 
 @app.on_callback_query(filters.regex(r"^lastep_"), group=-3)
@@ -4736,7 +4836,11 @@ async def torrent_link_handler(client, message: Message):
             "chat_id": message.chat.id,
         }
         _s, _e = extract_season_episode_from_sources(hint, display)
-        _held = await gate_enqueue(job, batch, [(_s, _e, None)] if _s and _e else [], "manual torrent / magnet") == "held"
+        _exact = True
+        if _e and not _s:
+            _s, _exact = gate_season(batch, _s)
+        _held = await gate_enqueue(job, batch, [(_s, _e, None)] if _s and _e else [], "manual torrent / magnet",
+                                   exact=_exact) == "held"
         queued.append((job_id, display + (" ⏸ held for your decision" if _held else "")))
     sub_channel = batch.get("sub_channel")
     dest_note = (f"📢 Will post to **{sub_channel['title']}**" if sub_channel and sub_channel.get("id")
@@ -4910,14 +5014,14 @@ async def torrent_channel_post_handler(client, message: Message):
         if not source:
             await _auto_notify(f"⚠️ **Auto torrent skipped**\n`{title_line}`\nBatch: `{batch['name']}`\n\nReason: {note}")
             return
-        if not await db.claim_torrent_post(key, {"batch": str(batch["_id"]), "title": title_line}):
-            print(f"🧲 Torrent Channel: {key} already handled — skipped")
-            if source[1] and source[2]:
-                await cleanup_files(source[0])
-            return
+        claimed = await db.claim_torrent_post(key, {"batch": str(batch["_id"]), "title": title_line})
+        dup_link = not claimed          # same torrent link posted again: don't skip silently — ask in the Debug Channel
+        if dup_link:
+            print(f"🧲 Torrent Channel: {key} already handled — asking in the Debug Channel")
         enabled_ok = Config.ROLE == "manager" or (FFMPEG and torrent_backend())
         if not enabled_ok:
-            await db.release_torrent_post(key)
+            if claimed:
+                await db.release_torrent_post(key)
             await _auto_notify("❌ Auto torrent can't run — ffmpeg or a torrent backend is missing. See /torrent_check.")
             if source[1] and source[2]:
                 await cleanup_files(source[0])
@@ -4937,10 +5041,22 @@ async def torrent_channel_post_handler(client, message: Message):
             "requested_by": uid,
             "chat_id": uid,
             "auto_key": key,
+            "dup_link": dup_link,
         }
         _s, _e = extract_season_episode_from_sources(title_line, text)
-        held = await gate_enqueue(job, batch, [(_s, _e, None)] if _s and _e else [], "auto torrent channel") == "held"
-        if held:
+        _exact = True
+        if _e and not _s:
+            _s, _exact = gate_season(batch, _s)
+        res = await gate_enqueue(
+            job, batch, [(_s, _e, None)] if _s and _e else [], "auto torrent channel", exact=_exact,
+            force_issue=("🔁 **Same torrent link** — this exact post/link was already handled once "
+                         f"(`{key}`).") if dup_link else None)
+        if res == "dropped":
+            active_jobs.pop(job_id, None)
+            if source[1] and source[2]:
+                await cleanup_files(source[0])
+            return
+        if res == "held":
             await _auto_notify(f"⏸ **Held for your decision** (Debug Channel)\n`{title_line}`\n📁 Batch: `{batch['name']}`")
             return
         await _auto_notify(
@@ -5472,7 +5588,7 @@ def build_batch_card(batch: dict, limit: int) -> str:
         if a.get("genres"):
             P.append((3, "🎭 " + _mdsafe(", ".join(a["genres"][:5]))))
     if not a:
-        P.append((1, f"⬆️ Last uploaded: {a.get('last_uploaded_episode', '—')}"))
+        P.append((1, "⬆️ Last uploaded: —  (set it with ⬆️ Last Uploaded Episode)"))
     P.append((0, ""))
     if sub and sub.get("id"):
         P.append((0, f"📢 Sub Channel: **{_mdsafe(sub.get('title', 'Linked'))}** — `{sub['id']}`"))
